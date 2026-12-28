@@ -10,7 +10,7 @@
 <meta name="theme-color" content="#000000">
 <title>Slideshow</title>
 <style>
-  :root { --fade: 2s; }
+  :root { --fade: 2s; --half: 1s; }
   * { box-sizing: border-box; }
   html, body {
     margin: 0; height: 100%; background: #000; color: #fff; overflow: hidden;
@@ -22,14 +22,15 @@
 
   /* ---------- Slides ---------- */
   #stage { position: fixed; inset: 0; background: #000; }
-  .slide {
-    position: absolute; inset: 0; opacity: 0; background: #000; /* solid black behind each photo */
-    transition: opacity var(--fade) ease-in-out;
-    will-change: opacity; transform: translateZ(0);
+  /* One single photo element: fades out to black, swaps, fades back in.
+     Nothing is ever layered behind it. */
+  #photo {
+    position: absolute; inset: 0; width: 100%; height: 100%;
+    object-fit: contain; display: block; background: #000;
+    opacity: 0; transition: opacity var(--half, 1s) ease-in-out;
+    will-change: opacity; pointer-events: none;
   }
-  .slide.show { opacity: 1; }
-  .slide.instant { transition: none; }
-  .slide img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; background: #000; }
+  #photo.show { opacity: 1; }
 
   /* ---------- Controls overlay ---------- */
   #ui {
@@ -128,10 +129,7 @@
 </head>
 <body class="ui-on">
 
-<div id="stage">
-  <div class="slide"><img alt=""></div>
-  <div class="slide"><img alt=""></div>
-</div>
+<div id="stage"><img id="photo" alt=""></div>
 
 <div id="empty" hidden>
   <h1>No photos yet</h1>
@@ -214,7 +212,8 @@
   /* ---------- Elements ---------- */
   const $ = id => document.getElementById(id);
   const body = document.body;
-  const layers = Array.from(document.querySelectorAll('.slide'));
+  const photo = $('photo');
+  const VERSION = 'v3';
   const panel = $('panel'), modal = $('modal');
 
   /* ---------- Settings ---------- */
@@ -223,14 +222,16 @@
     photo: num(localStorage.getItem(LS + 'photo'), DEFAULTS.photo),
     fade:  num(localStorage.getItem(LS + 'fade'),  DEFAULTS.fade)
   };
-  function applyFade() { document.documentElement.style.setProperty('--fade', settings.fade + 's'); }
+  function applyFade() {
+    document.documentElement.style.setProperty('--fade', settings.fade + 's');
+    document.documentElement.style.setProperty('--half', (settings.fade / 2) + 's');
+  }
 
   /* ---------- State ---------- */
   const items = new Map();   // key -> {key, src, kind:'remote'|'local', id?}
   let order = [];            // shuffled keys
   let pos = -1;              // index in order of the photo on screen
-  let front = 0;             // which layer is on top
-  let timer = null, playing = true, seq = 0, cleanupTimer = null;
+    let timer = null, playing = true, seq = 0;
   let remoteSource = '';
 
   /* ---------- Utilities ---------- */
@@ -465,35 +466,37 @@
     return order[pos];
   }
 
-  function clearLayer(layer) {
-    layer.classList.add('instant');
-    layer.classList.remove('show');
-    layer.style.zIndex = 0;
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+
+  function blankNow() {                 // instantly black, no transition
+    photo.style.transition = 'none';
+    photo.classList.remove('show');
+    void photo.offsetWidth;
+    photo.style.transition = '';
   }
 
+  // Dip-to-black transition: old photo fades OUT to black, the screen is wiped,
+  // then the new photo fades IN. Only one photo is ever on screen.
   async function show(item, mySeq) {
-    clearTimeout(cleanupTimer);
-    const target = layers[1 - front], other = layers[front];
-    const img = target.querySelector('img');
-    clearLayer(target);                 // hidden, black, below the current photo
-    img.src = item.src;
-    try { await img.decode(); } catch (e) { return mySeq === seq ? 'fail' : 'stale'; }
+    const pre = new Image();            // load & decode off-screen first
+    pre.src = item.src;
+    try { await pre.decode(); } catch (e) { return mySeq === seq ? 'fail' : 'stale'; }
     if (mySeq !== seq) return 'stale';
 
-    // New photo (on a solid black layer) fades in on top of the old one
-    other.style.zIndex = 1;
-    target.style.zIndex = 2;
-    void target.offsetWidth;            // commit opacity 0 before animating
-    target.classList.remove('instant');
-    requestAnimationFrame(() => requestAnimationFrame(() => target.classList.add('show')));
-    front = 1 - front;
+    if (photo.classList.contains('show')) {
+      photo.classList.remove('show');   // fade current photo to black
+      await wait(settings.fade * 500 + 60);
+      if (mySeq !== seq) return 'stale';
+    } else {
+      blankNow();                       // interrupted mid-fade: snap to black
+    }
 
-    // After the fade completes, fully remove the previous photo
-    cleanupTimer = setTimeout(() => {
-      if (mySeq !== seq) return;
-      clearLayer(other);
-      other.querySelector('img').removeAttribute('src');
-    }, settings.fade * 1000 + 150);
+    photo.removeAttribute('src');       // wipe completely
+    photo.src = item.src;
+    try { await photo.decode(); } catch (e) {}
+    if (mySeq !== seq) return 'stale';
+    void photo.offsetWidth;
+    photo.classList.add('show');        // fade new photo in from black
     return 'ok';
   }
 
@@ -508,7 +511,7 @@
     clearTimeout(timer);
     const mySeq = ++seq;
     updateEmpty();
-    if (!order.length) { layers.forEach(clearLayer); updateInfo(); return; }
+    if (!order.length) { blankNow(); photo.removeAttribute('src'); updateInfo(); return; }
     for (let tries = 0; tries < order.length; tries++) {
       const it = items.get(step(dir));
       if (!it) continue;
@@ -562,7 +565,7 @@
     const wake = !('wakeLock' in navigator) ? 'stay-awake unsupported — set Auto-Lock to Never'
                : wakeLock ? 'screen kept awake' : 'stay-awake inactive';
     $('status').textContent =
-      `${plural(remote, 'photo')} from ${remoteSource || '…'} · ${local} added on this iPad · ${wake}`;
+      `${VERSION} · ${plural(remote, 'photo')} from ${remoteSource || '…'} · ${local} added on this iPad · ${wake}`;
   }
   function updateEmpty() {
     const empty = items.size === 0;
