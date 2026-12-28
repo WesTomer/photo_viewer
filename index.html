@@ -23,17 +23,17 @@
   /* ---------- Slides ---------- */
   #stage { position: fixed; inset: 0; background: #000; }
   .slide {
-    position: absolute; inset: 0; opacity: 0;
+    position: absolute; inset: 0; opacity: 0; background: #000; /* solid black behind each photo */
     transition: opacity var(--fade) ease-in-out;
     will-change: opacity; transform: translateZ(0);
   }
   .slide.show { opacity: 1; }
   .slide.instant { transition: none; }
-  .slide img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; }
+  .slide img { width: 100%; height: 100%; object-fit: contain; display: block; pointer-events: none; background: #000; }
 
   /* ---------- Controls overlay ---------- */
   #ui {
-    position: fixed; inset: 0; opacity: 0; pointer-events: none;
+    position: fixed; inset: 0; opacity: 0; pointer-events: none; z-index: 10;
     transition: opacity .35s ease;
     background: linear-gradient(to top, rgba(0,0,0,.6) 0%, rgba(0,0,0,0) 50%),
                 linear-gradient(to bottom, rgba(0,0,0,.45) 0%, rgba(0,0,0,0) 18%);
@@ -87,7 +87,7 @@
 
   /* ---------- Empty state ---------- */
   #empty {
-    position: fixed; left: 50%; top: 32%; transform: translate(-50%, -50%);
+    position: fixed; left: 50%; top: 32%; transform: translate(-50%, -50%); z-index: 5;
     width: min(520px, calc(100% - 40px)); text-align: center; line-height: 1.5; opacity: .85;
   }
   #empty h1 { font-size: 24px; font-weight: 600; margin: 0 0 8px; }
@@ -199,8 +199,8 @@
      a custom domain or keep photos in a different folder.
      ========================================================= */
   const CONFIG = {
-    owner: '',             // GitHub username, e.g. 'wtomer'
-    repo: '',              // repository name, e.g. 'slideshow'
+    owner: '',             // GitHub username
+    repo: '',              // repository name
     folder: null,          // null = same folder as index.html; '' = repo root; 'photos' = subfolder
     refreshMinutes: 60,    // re-check GitHub for new photos (API limit ≈ 60 requests/hour)
     uiHideSeconds: 4,      // controls auto-hide delay
@@ -215,7 +215,7 @@
   const $ = id => document.getElementById(id);
   const body = document.body;
   const layers = Array.from(document.querySelectorAll('.slide'));
-  const ui = $('ui'), panel = $('panel'), modal = $('modal');
+  const panel = $('panel'), modal = $('modal');
 
   /* ---------- Settings ---------- */
   const num = (v, d) => { const n = parseFloat(v); return isFinite(n) && n > 0 ? n : d; };
@@ -230,7 +230,7 @@
   let order = [];            // shuffled keys
   let pos = -1;              // index in order of the photo on screen
   let front = 0;             // which layer is on top
-  let timer = null, playing = true, seq = 0;
+  let timer = null, playing = true, seq = 0, cleanupTimer = null;
   let remoteSource = '';
 
   /* ---------- Utilities ---------- */
@@ -399,7 +399,7 @@
       c.width = Math.round(w * scale); c.height = Math.round(h * scale);
       const ctx = c.getContext('2d');
       ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(img, 0, 0, c.width, c.height); // Safari applies EXIF orientation
+      ctx.drawImage(img, 0, 0, c.width, c.height);
       const blob = await new Promise(r => c.toBlob(r, 'image/jpeg', 0.9));
       c.width = c.height = 0;
       if (!blob) throw new Error('Could not convert image');
@@ -465,19 +465,35 @@
     return order[pos];
   }
 
+  function clearLayer(layer) {
+    layer.classList.add('instant');
+    layer.classList.remove('show');
+    layer.style.zIndex = 0;
+  }
+
   async function show(item, mySeq) {
+    clearTimeout(cleanupTimer);
     const target = layers[1 - front], other = layers[front];
     const img = target.querySelector('img');
-    target.classList.add('instant'); target.classList.remove('show');
+    clearLayer(target);                 // hidden, black, below the current photo
     img.src = item.src;
     try { await img.decode(); } catch (e) { return mySeq === seq ? 'fail' : 'stale'; }
     if (mySeq !== seq) return 'stale';
-    target.style.zIndex = 2; other.style.zIndex = 1;
+
+    // New photo (on a solid black layer) fades in on top of the old one
+    other.style.zIndex = 1;
+    target.style.zIndex = 2;
     void target.offsetWidth;            // commit opacity 0 before animating
     target.classList.remove('instant');
-    requestAnimationFrame(() => target.classList.add('show'));
-    other.classList.add('show');        // keep old photo visible underneath
+    requestAnimationFrame(() => requestAnimationFrame(() => target.classList.add('show')));
     front = 1 - front;
+
+    // After the fade completes, fully remove the previous photo
+    cleanupTimer = setTimeout(() => {
+      if (mySeq !== seq) return;
+      clearLayer(other);
+      other.querySelector('img').removeAttribute('src');
+    }, settings.fade * 1000 + 150);
     return 'ok';
   }
 
@@ -492,7 +508,7 @@
     clearTimeout(timer);
     const mySeq = ++seq;
     updateEmpty();
-    if (!order.length) { layers.forEach(l => l.classList.remove('show')); updateInfo(); return; }
+    if (!order.length) { layers.forEach(clearLayer); updateInfo(); return; }
     for (let tries = 0; tries < order.length; tries++) {
       const it = items.get(step(dir));
       if (!it) continue;
@@ -568,7 +584,7 @@
     requestWake();
     if (body.classList.contains('ui-on')) bumpUI();
     if (panel.contains(e.target) || modal.contains(e.target)) { down = null; return; }
-    down = { x: e.clientX, y: e.clientY, t: Date.now() };
+    down = { x: e.clientX, y: e.clientY };
   });
   document.addEventListener('pointerup', e => {
     if (!down) return;
