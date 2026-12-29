@@ -94,11 +94,11 @@
   #empty h1 { font-size: 24px; font-weight: 600; margin: 0 0 8px; }
 
   /* ---------- Manage added photos ---------- */
-  #modal {
+  #modal, #arrange {
     position: fixed; inset: 0; background: rgba(0,0,0,.6); z-index: 20;
     display: flex; align-items: center; justify-content: center;
   }
-  #modal[hidden] { display: none; }
+  #modal[hidden], #arrange[hidden] { display: none; }
   .sheet {
     width: min(760px, calc(100% - 32px)); max-height: calc(100% - 80px);
     background: #1c1c1e; border-radius: 22px; display: flex; flex-direction: column; overflow: hidden;
@@ -117,6 +117,24 @@
     background: rgba(0,0,0,.65); font-size: 18px; line-height: 34px; padding: 0;
   }
   #gridEmpty { padding: 20px 18px 30px; opacity: .6; text-align: center; }
+
+  /* ---------- Arrange (custom order) ---------- */
+  #arrangeList { overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 4px 12px 10px; }
+  .arow {
+    display: flex; align-items: center; gap: 10px; padding: 6px; margin-bottom: 6px;
+    border-radius: 12px; background: rgba(255,255,255,.06);
+  }
+  .arow.current { outline: 2px solid #0a84ff; }
+  .arow.dragging { background: rgba(10,132,255,.35); }
+  .handle {
+    width: 44px; height: 44px; flex: none; display: flex; align-items: center; justify-content: center;
+    font-size: 22px; opacity: .7; touch-action: none; cursor: grab;
+  }
+  .arow .num { width: 30px; flex: none; text-align: right; opacity: .5; font-size: 13px; }
+  .arow img { width: 64px; height: 64px; flex: none; object-fit: cover; border-radius: 8px; background: #333; }
+  .arow .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 15px; }
+  .arow button.mv { width: 42px; height: 42px; flex: none; border-radius: 10px; background: rgba(255,255,255,.12); font-size: 18px; }
+  .sheet-foot .row { justify-content: flex-start; }
 
   /* ---------- Toast ---------- */
   #toast {
@@ -158,6 +176,11 @@
       <div class="chips" id="fadeChips"></div>
     </div>
 
+    <div class="group">
+      <div class="label">Order</div>
+      <div class="chips" id="modeChips"></div>
+    </div>
+
     <div class="row actions">
       <label class="btn primary">＋ Add Photos
         <input id="fileInput" class="vh" type="file" accept="image/*" multiple>
@@ -181,6 +204,23 @@
     <div class="sheet-foot">
       <span></span>
       <button class="btn danger" id="clearBtn">Delete All Added</button>
+    </div>
+  </div>
+</div>
+
+<div id="arrange" hidden>
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2>Arrange custom order</h2>
+      <button class="btn" id="arrangeDoneBtn">Done</button>
+    </div>
+    <div class="sheet-note">Drag ☰ or use ↑ ↓ to reorder. Changes switch the slideshow to Custom order. New photos are added at the end.</div>
+    <div id="arrangeList"></div>
+    <div class="sheet-foot">
+      <div class="row">
+        <button class="btn" id="sortNameBtn">Sort A–Z</button>
+        <button class="btn" id="reverseBtn">Reverse</button>
+      </div>
     </div>
   </div>
 </div>
@@ -213,14 +253,16 @@
   const $ = id => document.getElementById(id);
   const body = document.body;
   const photo = $('photo');
-  const VERSION = 'v3';
-  const panel = $('panel'), modal = $('modal');
+  const VERSION = 'v4';
+  const panel = $('panel'), modal = $('modal'), arrange = $('arrange'), alist = $('arrangeList');
+  const anyModal = () => !modal.hidden || !arrange.hidden;
 
   /* ---------- Settings ---------- */
   const num = (v, d) => { const n = parseFloat(v); return isFinite(n) && n > 0 ? n : d; };
   const settings = {
     photo: num(localStorage.getItem(LS + 'photo'), DEFAULTS.photo),
-    fade:  num(localStorage.getItem(LS + 'fade'),  DEFAULTS.fade)
+    fade:  num(localStorage.getItem(LS + 'fade'),  DEFAULTS.fade),
+    mode:  localStorage.getItem(LS + 'mode') === 'custom' ? 'custom' : 'random'  // 'random' | 'custom'
   };
   function applyFade() {
     document.documentElement.style.setProperty('--fade', settings.fade + 's');
@@ -437,11 +479,162 @@
   }
 
   /* =========================================================
+     Order modes
+     Random: plays every photo once, then reshuffles for the next cycle.
+     Custom: plays in the order you arrange, then loops.
+     ========================================================= */
+  const CUSTOM_KEY = LS + 'customOrder';
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  function nameOf(it) {
+    if (it.kind === 'remote') {
+      try { return decodeURIComponent(it.src.split('/').pop()); } catch (e) { return it.src; }
+    }
+    return 'Added on iPad · ' + new Date(it.added).toLocaleString();
+  }
+  function defaultSort(keys) {
+    return keys.sort((a, b) => {
+      const A = items.get(a), B = items.get(b);
+      if (A.kind !== B.kind) return A.kind === 'remote' ? -1 : 1;
+      if (A.kind === 'local') return A.added - B.added;
+      return collator.compare(nameOf(A), nameOf(B));
+    });
+  }
+  function customOrder() {
+    let saved = [];
+    try { saved = JSON.parse(localStorage.getItem(CUSTOM_KEY) || '[]'); } catch (e) {}
+    const live = new Set(items.keys());
+    const out = [], have = new Set();
+    for (const k of saved) if (live.has(k) && !have.has(k)) { out.push(k); have.add(k); }
+    return out.concat(defaultSort([...live].filter(k => !have.has(k))));
+  }
+  function saveCustom(keys) { localStorage.setItem(CUSTOM_KEY, JSON.stringify(keys)); }
+
+  function setMode(m) {
+    settings.mode = m;
+    localStorage.setItem(LS + 'mode', m);
+    const cur = order[pos];
+    if (m === 'random') {
+      const others = shuffle(order.filter(k => k !== cur));
+      order = cur ? [cur, ...others] : others;   // current photo starts the new random cycle
+      pos = cur ? 0 : -1;
+    } else {
+      order = customOrder();
+      pos = cur ? order.indexOf(cur) : -1;
+    }
+    renderModeChips(); updateInfo(); preloadNext();
+  }
+
+  function renderModeChips() {
+    const el = $('modeChips'); el.innerHTML = '';
+    [['random', 'Random'], ['custom', 'Custom']].forEach(([m, label]) => {
+      const b = document.createElement('button');
+      b.className = 'chip' + (settings.mode === m ? ' active' : '');
+      b.textContent = label;
+      b.addEventListener('click', () => {
+        if (settings.mode === m) return;
+        setMode(m);
+        toast(m === 'random' ? 'Random — every photo once, then reshuffled' : 'Custom order', 2200);
+      });
+      el.appendChild(b);
+    });
+    const a = document.createElement('button');
+    a.className = 'chip'; a.textContent = 'Arrange…';
+    a.addEventListener('click', openArrange);
+    el.appendChild(a);
+  }
+
+  /* ---------- Arrange sheet ---------- */
+  function renderArrange() {
+    alist.innerHTML = '';
+    const cur = order[pos];
+    customOrder().forEach(k => {
+      const it = items.get(k);
+      const row = document.createElement('div');
+      row.className = 'arow' + (k === cur ? ' current' : '');
+      row.dataset.key = k;
+      row.innerHTML =
+        '<div class="handle" aria-label="Drag to reorder">☰</div><span class="num"></span>' +
+        '<img loading="lazy" alt=""><div class="name"></div>' +
+        '<button class="mv" data-d="-1" aria-label="Move up">↑</button>' +
+        '<button class="mv" data-d="1" aria-label="Move down">↓</button>';
+      row.querySelector('img').src = it.src;
+      row.querySelector('.name').textContent = nameOf(it);
+      alist.appendChild(row);
+    });
+    renumber();
+  }
+  function renumber() { Array.from(alist.children).forEach((r, i) => { r.querySelector('.num').textContent = i + 1; }); }
+  function commitArrange() {
+    saveCustom(Array.from(alist.children).map(r => r.dataset.key));
+    renumber();
+    if (settings.mode !== 'custom') { setMode('custom'); toast('Switched to Custom order', 2000); }
+    else syncOrder();
+  }
+  function openArrange() { renderArrange(); arrange.hidden = false; clearTimeout(uiTimer); }
+
+  alist.addEventListener('click', e => {
+    const b = e.target.closest('button.mv'); if (!b) return;
+    const row = b.closest('.arow');
+    if (b.dataset.d === '-1' && row.previousElementSibling) alist.insertBefore(row, row.previousElementSibling);
+    else if (b.dataset.d === '1' && row.nextElementSibling) alist.insertBefore(row.nextElementSibling, row);
+    else return;
+    commitArrange();
+  });
+
+  // Drag to reorder (touch, pen or mouse) using the ☰ handle
+  let drag = null;
+  alist.addEventListener('pointerdown', e => {
+    const h = e.target.closest('.handle'); if (!h) return;
+    e.preventDefault();
+    drag = { row: h.closest('.arow'), id: e.pointerId };
+    drag.row.classList.add('dragging');
+    try { h.setPointerCapture(e.pointerId); } catch (_) {}
+  });
+  alist.addEventListener('pointermove', e => {
+    if (!drag || e.pointerId !== drag.id) return;
+    e.preventDefault();
+    const y = e.clientY, lr = alist.getBoundingClientRect();
+    if (y < lr.top + 50) alist.scrollTop -= 14;
+    else if (y > lr.bottom - 50) alist.scrollTop += 14;
+    let before = null;
+    for (const r of alist.children) {
+      if (r === drag.row) continue;
+      const rc = r.getBoundingClientRect();
+      if (y < rc.top + rc.height / 2) { before = r; break; }
+    }
+    if (before) { if (drag.row.nextElementSibling !== before) alist.insertBefore(drag.row, before); }
+    else if (alist.lastElementChild !== drag.row) alist.appendChild(drag.row);
+  });
+  function endDrag() {
+    if (!drag) return;
+    drag.row.classList.remove('dragging'); drag = null;
+    commitArrange();
+  }
+  alist.addEventListener('pointerup', endDrag);
+  alist.addEventListener('pointercancel', endDrag);
+
+  $('sortNameBtn').addEventListener('click', () => {
+    saveCustom(defaultSort([...items.keys()])); renderArrange(); commitArrange();
+  });
+  $('reverseBtn').addEventListener('click', () => {
+    Array.from(alist.children).reverse().forEach(r => alist.appendChild(r)); commitArrange();
+  });
+  $('arrangeDoneBtn').addEventListener('click', () => { arrange.hidden = true; bumpUI(); });
+
+  /* =========================================================
      Playlist & playback
      ========================================================= */
   function syncOrder() {
     const live = new Set(items.keys());
     const cur = order[pos];
+    if (settings.mode === 'custom') {
+      const oldPos = pos;
+      order = customOrder();
+      const i = cur ? order.indexOf(cur) : -1;
+      pos = i >= 0 ? i : Math.min(oldPos, order.length) - 1;   // removed photo: continue from same spot
+      updateInfo();
+      return;
+    }
     order = order.filter(k => live.has(k));
     const present = new Set(order);
     const fresh = shuffle([...live].filter(k => !present.has(k)));
@@ -461,7 +654,7 @@
   }
   function step(dir) {
     pos += dir;
-    if (pos >= order.length) { reshuffle(); pos = 0; }
+    if (pos >= order.length) { if (settings.mode === 'random') reshuffle(); pos = 0; }
     if (pos < 0) pos = order.length - 1;
     return order[pos];
   }
@@ -565,7 +758,7 @@
     const wake = !('wakeLock' in navigator) ? 'stay-awake unsupported — set Auto-Lock to Never'
                : wakeLock ? 'screen kept awake' : 'stay-awake inactive';
     $('status').textContent =
-      `${VERSION} · ${plural(remote, 'photo')} from ${remoteSource || '…'} · ${local} added on this iPad · ${wake}`;
+      `${VERSION} · ${settings.mode === 'random' ? 'Random' : 'Custom'} order · ${plural(remote, 'photo')} from ${remoteSource || '…'} · ${local} added on this iPad · ${wake}`;
   }
   function updateEmpty() {
     const empty = items.size === 0;
@@ -576,7 +769,7 @@
   let uiTimer;
   function showUI() { body.classList.add('ui-on'); bumpUI(); }
   function hideUI() {
-    if (!modal.hidden || items.size === 0) return;
+    if (anyModal() || items.size === 0) return;
     body.classList.remove('ui-on');
   }
   function bumpUI() { clearTimeout(uiTimer); uiTimer = setTimeout(hideUI, CONFIG.uiHideSeconds * 1000); }
@@ -586,7 +779,7 @@
   document.addEventListener('pointerdown', e => {
     requestWake();
     if (body.classList.contains('ui-on')) bumpUI();
-    if (panel.contains(e.target) || modal.contains(e.target)) { down = null; return; }
+    if (panel.contains(e.target) || modal.contains(e.target) || arrange.contains(e.target)) { down = null; return; }
     down = { x: e.clientX, y: e.clientY };
   });
   document.addEventListener('pointerup', e => {
@@ -672,6 +865,7 @@
     applyFade(); updatePlay();
     buildChips($('photoChips'), PHOTO_TIMES, 'photo', fmtTime);
     buildChips($('fadeChips'), FADE_TIMES, 'fade', fmtTime);
+    renderModeChips();
     if (navigator.storage && navigator.storage.persist) { try { navigator.storage.persist(); } catch (e) {} }
 
     try {
